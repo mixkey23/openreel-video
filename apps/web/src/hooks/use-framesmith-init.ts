@@ -15,6 +15,9 @@
 import { useEffect, useRef } from "react";
 import { useProjectStore } from "../stores/project-store";
 import { applyMusicToStore } from "./use-framesmith-music";
+import { TRANSITION_TYPES } from "@openreel/core";
+import { v4 as uuidv4 } from "uuid";
+import { planTransitions, type FramesmithTransitionSpec, type PlacedClip } from "../utils/framesmith-transitions";
 
 export const FRAMESMITH_STORAGE_KEY = "__framesmith_config__";
 
@@ -27,6 +30,9 @@ export interface FramesmithClip {
   audioDuration?: number | null;
   beat_id?: string;
   name?: string;
+  /** Seconds of extra picture Framesmith put before / after the visible clip (boomerang handles for a transition at its cuts). The file is `handle_in + duration + handle_out` long. */
+  handle_in?: number;
+  handle_out?: number;
 }
 
 export interface FramesmithConfig {
@@ -36,6 +42,8 @@ export interface FramesmithConfig {
   mode?: "init" | "restore";
   /** Musical Director track (approved sequences only); absent when the feature is off. See utils/framesmith-music.ts. */
   music?: unknown;
+  /** Transitions at the cuts between scenes that are not one continuous shot (fresh init only). See utils/framesmith-transitions.ts. */
+  transitions?: FramesmithTransitionSpec[];
 }
 
 /** Module-level episodeId so the auto-save hook can POST back to Framesmith. */
@@ -177,6 +185,7 @@ export function useFramesmithInit() {
 
       // ── Import video clips ────────────────────────────────────────────
       let videosImported = 0;
+      const placedClips = new Map<string, PlacedClip>();   // Framesmith clip id -> the timeline clip it became (for the transitions)
       for (const clip of clips) {
         if (!clip.url) {
           console.log(`[Framesmith] Skip video ${clip.id} — pending`);
@@ -212,6 +221,18 @@ export function useFramesmithInit() {
           if (addResult.success) {
             console.log(`[Framesmith] Video ${clip.id} → timeline at ${startTime}s`);
             videosImported++;
+            const findMade = () => useProjectStore.getState().project.timeline.tracks
+              .find((t) => t.id === videoTrack.id)?.clips
+              .filter((c) => c.mediaId === mediaItem.id).pop();
+            let made = findMade();
+            const hIn = clip.handle_in ?? 0;
+            const hOut = clip.handle_out ?? 0;
+            if (made && (hIn > 0 || hOut > 0)) {
+              // The file carries handles: show only the clip proper (in/out points inside the file), so a transition centred on the cut has real picture on both sides.
+              await useProjectStore.getState().trimClip(made.id, hIn, hIn + clip.duration);
+              made = findMade();
+            }
+            if (made) placedClips.set(clip.id, { id: made.id, startTime: made.startTime, duration: made.duration });
           } else {
             console.error(`[Framesmith] addClip failed for video ${clip.id}`);
           }
@@ -273,6 +294,22 @@ export function useFramesmithInit() {
         } catch (err) {
           console.error(`[Framesmith] Error importing audio beat=${beatId}:`, err);
         }
+      }
+
+      // Transitions at the cuts Framesmith marked (scenes that are not one continuous shot)
+      if (config.transitions?.length) {
+        const plan = planTransitions(config.transitions, placedClips, TRANSITION_TYPES);
+        for (const s of plan.skipped) console.warn(`[Framesmith] Transition ${s.spec.from_clip_id} → ${s.spec.to_clip_id} skipped: ${s.reason}`);
+        let transitionsAdded = 0;
+        for (const t of plan.add) {
+          const added = await useProjectStore.getState().addClipTransition({
+            id: `transition-${uuidv4()}`, clipAId: t.clipAId, clipBId: t.clipBId,
+            type: t.type as (typeof TRANSITION_TYPES)[number], duration: t.duration, params: t.params,
+          });
+          if (added) transitionsAdded++;
+          else console.error(`[Framesmith] addClipTransition failed for ${t.clipAId} → ${t.clipBId}`);
+        }
+        console.log(`[Framesmith] Transitions — ${transitionsAdded}/${config.transitions.length} added`);
       }
 
       // Musical Director track (only when Framesmith sent one)
